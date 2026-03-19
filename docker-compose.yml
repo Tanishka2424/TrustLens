@@ -1,0 +1,107 @@
+version: "3.9"
+
+# ============================================================
+# CryptoTruth — Full Stack Docker Compose
+# ============================================================
+# Services:
+#   mongo        : MongoDB 7
+#   ml-api       : FastAPI + BERT (port 8000)
+#   backend      : Node.js Express (port 3000)
+#   frontend     : React via Nginx (port 80)
+#
+# Usage:
+#   cp .env.example .env      # fill in secrets
+#   docker compose up --build
+# ============================================================
+
+services:
+
+  # ── MongoDB ────────────────────────────────────────────────
+  mongo:
+    image: mongo:7.0
+    container_name: cryptotruth-mongo
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_DATABASE: cryptofakenews
+    volumes:
+      - mongo_data:/data/db
+    ports:
+      - "27017:27017"        # expose for local dev; remove in production
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── ML API (FastAPI + BERT) ────────────────────────────────
+  ml-api:
+    build:
+      context: ./ml-api
+      dockerfile: Dockerfile
+    container_name: cryptotruth-ml
+    restart: unless-stopped
+    environment:
+      MODEL_DIR: /app/model
+      DEVICE: cpu                # change to "cuda" if GPU available
+      FAKE_THRESHOLD: "0.5"
+      MAX_LEN: "256"
+    volumes:
+      # Mount trained model directory from host
+      - ./ml-model/checkpoints/best_model:/app/model:ro
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s          # BERT loading takes time
+
+  # ── Backend (Node.js) ──────────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: cryptotruth-backend
+    restart: unless-stopped
+    depends_on:
+      mongo:
+        condition: service_healthy
+      ml-api:
+        condition: service_healthy
+    environment:
+      PORT: 3000
+      MONGODB_URI: mongodb://mongo:27017/cryptofakenews
+      ML_API_URL: http://ml-api:8000
+      JWT_SECRET: ${JWT_SECRET}
+      JWT_EXPIRES: 7d
+      CORS_ORIGIN: http://localhost
+      CRYPTOPANIC_TOKEN: ${CRYPTOPANIC_TOKEN:-public}
+      ENABLE_NEWS_FETCHER: ${ENABLE_NEWS_FETCHER:-true}
+      NEWS_FETCH_INTERVAL_MINUTES: ${NEWS_FETCH_INTERVAL_MINUTES:-15}
+    ports:
+      - "3000:3000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  # ── Frontend (React → Nginx) ───────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: http://localhost:3000/api
+        VITE_WS_URL:  ws://localhost:3000/ws
+    container_name: cryptotruth-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "80:80"
+
+volumes:
+  mongo_data:
+    driver: local
